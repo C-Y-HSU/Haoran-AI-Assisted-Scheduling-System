@@ -387,4 +387,140 @@ if st.session_state.is_admin:
                             temp_df.at[row_idx, str(target_d)] = token
 
                     st.session_state.schedule_df = normalize_schedule_codes(
-                        temp
+                        temp_df, st.session_state.year, st.session_state.month
+                    )
+                    st.rerun()
+
+    st.subheader(
+        "✏️ 班表編輯區（點選儲存格可下拉選擇，或直接輸入代碼 `2`~`12` / `R` 自動轉換）"
+    )
+
+    display_edit_df = st.session_state.schedule_df.fillna("")
+
+    column_config = {
+        "分區": st.column_config.TextColumn("分區", width="small"),
+        "編號": st.column_config.NumberColumn("編號", disabled=True, width="small"),
+        "姓名": st.column_config.TextColumn("姓名", width="small"),
+        "已公休天數": st.column_config.NumberColumn(
+            "已公休天數", min_value=0, max_value=365, step=1, width="small"
+        ),
+        "公休": st.column_config.NumberColumn(
+            "公休", min_value=0, max_value=365, step=1, width="small"
+        ),
+    }
+    for d, wd, _ in days_info:
+        column_config[str(d)] = st.column_config.SelectboxColumn(
+            label=f"{d}\n({wd})",
+            options=EDITOR_DROPDOWN_OPTIONS,
+            width="small",
+        )
+
+    edited_df = st.data_editor(
+        display_edit_df,
+        column_config=column_config,
+        hide_index=True,
+        use_container_width=True,
+        height=465,
+        key="schedule_editor",
+    )
+
+    converted_df = normalize_schedule_codes(
+        edited_df, st.session_state.year, st.session_state.month
+    )
+    if not converted_df.equals(st.session_state.schedule_df):
+        st.session_state.schedule_df = converted_df
+        st.rerun()
+    else:
+        st.session_state.schedule_df = converted_df
+
+# ==========================================
+# 即時視覺化預覽與統計表
+# ==========================================
+personal_stats, daily_stats = compute_statistics(
+    st.session_state.schedule_df,
+    st.session_state.year,
+    st.session_state.month,
+)
+
+preview_df = pd.concat(
+    [
+        st.session_state.schedule_df[["分區", "編號", "姓名"] + day_cols],
+        personal_stats,
+    ],
+    axis=1,
+)
+
+rename_map = {str(d): f"{d}({wd})" for d, wd, _ in days_info}
+weekend_display_cols = {f"{d}({wd})" for d, wd, is_wk in days_info if is_wk}
+preview_display_df = preview_df.rename(columns=rename_map)
+
+
+def style_main_table(df_to_style: pd.DataFrame):
+    styles = pd.DataFrame("", index=df_to_style.index, columns=df_to_style.columns)
+    for col in df_to_style.columns:
+        if col in weekend_display_cols:
+            styles[col] += "background-color: #FFF5F5;"
+        if col == "假日放假天數":
+            styles[col] += "background-color: #F4B084; color: #9C0006; font-weight: bold;"
+        elif col == "排休天數":
+            styles[col] += "background-color: #FFFF00; color: #0000FF; font-weight: bold;"
+        elif col in [
+            "早班天數",
+            "白班8-5天數",
+            "小夜天數",
+            "大夜天數",
+            "已公休天數",
+            "公休",
+        ]:
+            styles[col] += "color: #FF0000; font-weight: bold;"
+
+    for r_idx in df_to_style.index:
+        for col in rename_map.values():
+            val = str(df_to_style.at[r_idx, col]).strip()
+            if val == "排休":
+                styles.at[r_idx, col] = (
+                    "background-color: #A6A6A6; color: #FFFFFF; font-weight: bold;"
+                )
+            elif val == "大":
+                styles.at[r_idx, col] += "color: #1F4E79; font-weight: bold;"
+            elif val == "小":
+                styles.at[r_idx, col] += "color: #375623; font-weight: bold;"
+    return styles
+
+
+st.subheader("📊 即時班表總覽與個人時數統計")
+st.dataframe(
+    preview_display_df.style.apply(style_main_table, axis=None),
+    hide_index=True,
+    use_container_width=True,
+    height=465,
+)
+
+st.subheader("🚨 每日各班別照護人力檢核（地、感不計入白班）")
+daily_display_df = daily_stats.rename(columns=rename_map)
+
+
+def style_daily_table(df_daily: pd.DataFrame):
+    styles = pd.DataFrame("", index=df_daily.index, columns=df_daily.columns)
+    for row_label in ["小夜照護人力", "大夜照護人力"]:
+        for col in df_daily.columns:
+            val = df_daily.at[row_label, col]
+            if val == 0:
+                styles.at[row_label, col] = (
+                    "background-color: #FF0000; color: #FFFFFF; font-weight: bold;"
+                )
+            elif val == 1:
+                styles.at[row_label, col] = (
+                    "background-color: #FFC000; color: #000000; font-weight: bold;"
+                )
+    return styles
+
+
+st.dataframe(
+    daily_display_df.style.apply(style_daily_table, axis=None),
+    use_container_width=True,
+)
+
+st.caption(
+    "班別時間說明：地 / 白 08:30-17:00 ｜ 早 08:00-16:00 ｜ 小 16:00-24:00 ｜ 大 24:00-08:00"
+)
