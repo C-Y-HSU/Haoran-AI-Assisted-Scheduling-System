@@ -39,7 +39,7 @@ if "backup_df" not in st.session_state:
 # ==========================================
 # Pydantic Schema for Gemini Structured Output
 # ==========================================
-class StaffScheduleItem(Base):
+class StaffScheduleItem(BaseModel):
     staff_id: int = Field(description="人員編號 (1~12)")
     name: str = Field(description="人員姓名")
     shifts: list[str] = Field(
