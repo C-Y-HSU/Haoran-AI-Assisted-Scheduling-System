@@ -1,0 +1,438 @@
+import copy
+import json
+import os
+from google import genai
+from google.genai import types
+import pandas as pd
+from pydantic import BaseModel, Field
+from schedule_engine import (
+    SHIFT_OPTIONS,
+    compute_statistics,
+    create_empty_schedule,
+    export_to_excel,
+    get_days_in_month,
+    import_from_excel,
+)
+import streamlit as st
+
+st.set_page_config(
+    page_title="臺北市立浩然敬老院 - 護理人員排班系統",
+    page_icon="🏥",
+    layout="wide",
+)
+
+# 初始化 Session State
+if "is_admin" not in st.session_state:
+    st.session_state.is_admin = False
+if "year" not in st.session_state:
+    st.session_state.year = 2027
+if "month" not in st.session_state:
+    st.session_state.month = 1
+if "required_off" not in st.session_state:
+    st.session_state.required_off = 11
+if "schedule_df" not in st.session_state:
+    st.session_state.schedule_df = create_empty_schedule(2027, 1)
+if "backup_df" not in st.session_state:
+    st.session_state.backup_df = None
+
+
+# ==========================================
+# Pydantic Schema for Gemini Structured Output
+# ==========================================
+class StaffScheduleItem(BaseModel):
+    staff_id: int = Field(description="人員編號 (1~12)")
+    name: str = Field(description="人員姓名")
+    shifts: list[str] = Field(
+        description="該員當月每日班別陣列，長度必須等於當月總天數，僅能使用合法班別代碼"
+    )
+
+
+class AIScheduleResponse(BaseModel):
+    reasoning: str = Field(description="簡述本次排班考量的規則與人力分配邏輯")
+    schedules: list[StaffScheduleItem]
+
+
+def generate_ai_schedule(
+    df: pd.DataFrame, year: int, month: int, required_off: int, user_prompt: str
+) -> tuple[pd.DataFrame, str]:
+    api_key = st.secrets.get("GEMINI_API_KEY") or os.environ.get(
+        "GEMINI_API_KEY"
+    )
+    if not api_key:
+        raise ValueError(
+            "尚未設定 GEMINI_API_KEY，請至 Streamlit Secrets 新增。"
+        )
+
+    client = genai.Client(api_key=api_key)
+    days_info = get_days_in_month(year, month)
+    num_days = len(days_info)
+    day_cols = [str(d) for d, _, _ in days_info]
+
+    calendar_desc = ", ".join(
+        [f"{d}日(週{wd})" for d, wd, _ in days_info]
+    )
+
+    # 整理目前班表狀態（已填寫的格子視為硬性鎖定條件）
+    current_state = []
+    for _, row in df.iterrows():
+        locked_shifts = {
+            c: str(row[c]).strip()
+            for c in day_cols
+            if str(row[c]).strip() != ""
+        }
+        current_state.append({
+            "staff_id": int(row["編號"]),
+            "zone": row["分區"] if row["分區"] else "安養區",
+            "name": row["姓名"],
+            "locked_shifts": locked_shifts,
+        })
+
+    system_instruction = f"""
+你是台灣長照機構（臺北市立浩然敬老院）的專業護理排班助手。
+請根據使用者提供的文字規則與目前班表狀態，為 {year}年{month}月（共 {num_days} 天）生成完整班表。
+
+【嚴格遵守規則】
+1. 合法班別代碼僅限：{SHIFT_OPTIONS[1:]}（空白請用 ""，但請盡量將所有空格排滿班別或排休）。
+2. locked_shifts 中已經填好的日期與班別「絕對不可更動」，必須原封不動保留在對應日期的位置。
+3. 每位人員的 shifts 陣列長度必須精準等於 {num_days}（索引 0 代表 1 日，依序類推）。
+4. 護理勞基法與基本安全防呆：
+   - 避免「大夜」結束後隔天直接接「白」或「早」，大夜後建議安排「排休」或繼續「大」。
+   - 避免連續工作超過 6 天未排休。
+   - 「地」、「感」不計入白班照護人力。
+"""
+
+    prompt_content = f"""
+【當月日期與星期對照】
+{calendar_desc}
+
+【當月應休天數目標】
+{required_off} 天（排休）
+
+【目前人員與已鎖定班別】
+{json.dumps(current_state, ensure_ascii=False, indent=2)}
+
+【排班者文字指令與規則】
+{user_prompt}
+"""
+
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=prompt_content,
+        config=types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            response_mime_type="application/json",
+            response_schema=AIScheduleResponse,
+            temperature=0.2,
+        ),
+    )
+
+    result_data = json.loads(response.text)
+    new_df = df.copy()
+
+    for item in result_data["schedules"]:
+        sid = item["staff_id"]
+        shifts = item["shifts"]
+        if len(shifts) != num_days:
+            continue
+        row_idx = new_df.index[new_df["編號"] == sid].tolist()
+        if row_idx:
+            idx = row_idx[0]
+            for d_idx, val in enumerate(shifts):
+                col_name = str(d_idx + 1)
+                # 雙重保險：若原本已有填值，強制保留原值
+                orig_val = str(df.at[idx, col_name]).strip()
+                if orig_val != "":
+                    new_df.at[idx, col_name] = orig_val
+                else:
+                    clean_val = val.strip() if val.strip() in SHIFT_OPTIONS else ""
+                    new_df.at[idx, col_name] = clean_val
+
+    return new_df, result_data["reasoning"]
+
+
+# ==========================================
+# 側邊欄：權限管理、檔案匯入/匯出
+# ==========================================
+with st.sidebar:
+    st.header("🔐 系統權限控制")
+    if not st.session_state.is_admin:
+        st.info("目前為【唯讀檢視模式】，僅供查詢班表。")
+        pwd_input = st.text_input("輸入排班管理密碼以解鎖編輯", type="password")
+        if st.button("解鎖編輯模式", use_container_width=True):
+            correct_pwd = st.secrets.get("ADMIN_PASSWORD", "1234")
+            if pwd_input == correct_pwd:
+                st.session_state.is_admin = True
+                st.rerun()
+            else:
+                st.error("密碼錯誤，無法進入編輯模式。")
+    else:
+        st.success("✅ 已解鎖【排班編輯模式】")
+        if st.button("鎖定並返回檢視模式", use_container_width=True):
+            st.session_state.is_admin = False
+            st.rerun()
+
+    st.divider()
+
+    # 編輯模式才顯示月份切換與 Excel 匯入
+    if st.session_state.is_admin:
+        st.subheader("📅 班表月份設定")
+        col_y, col_m = st.columns(2)
+        with col_y:
+            sel_year = st.number_input(
+                "西元年",
+                min_value=2024,
+                max_value=2035,
+                value=st.session_state.year,
+            )
+        with col_m:
+            sel_month = st.selectbox(
+                "月份",
+                options=list(range(1, 13)),
+                index=st.session_state.month - 1,
+            )
+        sel_off = st.number_input(
+            "當月應休 (OFF 天數)",
+            min_value=0,
+            max_value=20,
+            value=st.session_state.required_off,
+        )
+
+        if (
+            sel_year != st.session_state.year
+            or sel_month != st.session_state.month
+        ):
+            if st.button("切換月份（建立新空白表）", use_container_width=True):
+                st.session_state.year = sel_year
+                st.session_state.month = sel_month
+                st.session_state.required_off = sel_off
+                st.session_state.schedule_df = create_empty_schedule(
+                    sel_year, sel_month
+                )
+                st.rerun()
+        else:
+            st.session_state.required_off = sel_off
+
+        st.divider()
+        st.subheader("📂 匯入舊班表 (.xlsx)")
+        uploaded_file = st.file_uploader(
+            "上傳本系統匯出的 Excel 繼續編輯", type=["xlsx"]
+        )
+        if uploaded_file is not None:
+            if st.button("確認載入此檔案", use_container_width=True):
+                try:
+                    y, m, off, loaded_df = import_from_excel(
+                        uploaded_file.read()
+                    )
+                    st.session_state.year = y
+                    st.session_state.month = m
+                    st.session_state.required_off = off
+                    st.session_state.schedule_df = loaded_df
+                    st.success(f"成功載入 {y-1911}年{m}月 班表！")
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"匯入失敗：{e}")
+
+    st.divider()
+    st.subheader("📥 匯出核章版 Excel")
+    excel_bytes = export_to_excel(
+        st.session_state.schedule_df,
+        st.session_state.year,
+        st.session_state.month,
+        st.session_state.required_off,
+    )
+    roc_y = st.session_state.year - 1911
+    st.download_button(
+        label=f"下載 {roc_y}年{st.session_state.month}月 班表 (.xlsx)",
+        data=excel_bytes,
+        file_name=f"浩然敬老院_安養區班表_{roc_y}年{st.session_state.month}月.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        use_container_width=True,
+    )
+
+
+# ==========================================
+# 主畫面標題與班表顯示
+# ==========================================
+roc_year = st.session_state.year - 1911
+st.title(
+    f"臺北市立浩然敬老院保健養護組安養區 {roc_year} 年 {st.session_state.month} 月份 護理人員班表 ( {st.session_state.required_off}天 OFF )"
+)
+
+days_info = get_days_in_month(st.session_state.year, st.session_state.month)
+day_cols = [str(d) for d, _, _ in days_info]
+
+# ==========================================
+# 編輯模式專區：AI 智慧排班助手 + 互動編輯器
+# ==========================================
+if st.session_state.is_admin:
+    with st.expander("🤖 Gemini AI 智慧排班助手（點擊展開）", expanded=False):
+        st.caption(
+            "提示：系統會自動鎖定下方表格中「已經填好」的排休與班別，AI 只會針對「空白格」進行填補。"
+        )
+        default_prompt = (
+            "1. 保留目前表格中已填寫的排休與班別不動。\n"
+            "2. 安養區（1~9號）每日至少需有 1 名白班、1 名小夜、1 名大夜照護人力。\n"
+            "3. 致中組（10~11號）與感控（12號）不輪值小夜與大夜。\n"
+            f"4. 每位同仁當月排休總天數盡量接近 {st.session_state.required_off} 天，大夜班結束後請安排連續排休。"
+        )
+        ai_prompt = st.text_area(
+            "輸入本月排班規則與同仁需求：", value=default_prompt, height=110
+        )
+
+        c_ai1, c_ai2, _ = st.columns([1.5, 1.5, 4])
+        with c_ai1:
+            if st.button("✨ 執行 AI 自動排班", type="primary", use_container_width=True):
+                with st.spinner("Gemini 正在計算最佳班表組合..."):
+                    try:
+                        st.session_state.backup_df = (
+                            st.session_state.schedule_df.copy()
+                        )
+                        updated_df, reasoning = generate_ai_schedule(
+                            st.session_state.schedule_df,
+                            st.session_state.year,
+                            st.session_state.month,
+                            st.session_state.required_off,
+                            ai_prompt,
+                        )
+                        st.session_state.schedule_df = updated_df
+                        st.session_state.last_ai_note = reasoning
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"AI 排班發生錯誤：{e}")
+        with c_ai2:
+            if st.session_state.backup_df is not None:
+                if st.button("↩️ 還原 AI 排班前狀態", use_container_width=True):
+                    st.session_state.schedule_df = (
+                        st.session_state.backup_df.copy()
+                    )
+                    st.session_state.backup_df = None
+                    st.rerun()
+
+        if "last_ai_note" in st.session_state and st.session_state.last_ai_note:
+            st.info(f"**AI 排班說明：** {st.session_state.last_ai_note}")
+
+    st.subheader("✏️ 班表編輯區（點選儲存格即可切換班別，右側可手動修改公休）")
+    column_config = {
+        "分區": st.column_config.TextColumn("分區", width="small"),
+        "編號": st.column_config.NumberColumn("編號", disabled=True, width="small"),
+        "姓名": st.column_config.TextColumn("姓名", width="small"),
+        "已公休天數": st.column_config.NumberColumn(
+            "已公休天數", min_value=0, max_value=365, step=1, width="small"
+        ),
+        "公休": st.column_config.NumberColumn(
+            "公休", min_value=0, max_value=365, step=1, width="small"
+        ),
+    }
+    for d, wd, _ in days_info:
+        column_config[str(d)] = st.column_config.SelectboxColumn(
+            label=f"{d}\n({wd})",
+            options=SHIFT_OPTIONS,
+            width="small",
+        )
+
+    edited_df = st.data_editor(
+        st.session_state.schedule_df,
+        column_config=column_config,
+        hide_index=True,
+        use_container_width=True,
+        height=465,
+        key="schedule_editor",
+    )
+    st.session_state.schedule_df = edited_df
+
+# ==========================================
+# 即時視覺化預覽與統計表（檢視模式 & 編輯模式皆即時同步）
+# ==========================================
+personal_stats, daily_stats = compute_statistics(
+    st.session_state.schedule_df,
+    st.session_state.year,
+    st.session_state.month,
+)
+
+# 組合完整預覽表（含右側個人統計）
+preview_df = pd.concat(
+    [
+        st.session_state.schedule_df[["分區", "編號", "姓名"] + day_cols],
+        personal_stats,
+    ],
+    axis=1,
+)
+
+# 重新命名日期欄位加上星期，方便檢視
+rename_map = {str(d): f"{d}({wd})" for d, wd, _ in days_info}
+weekend_display_cols = {f"{d}({wd})" for d, wd, is_wk in days_info if is_wk}
+preview_display_df = preview_df.rename(columns=rename_map)
+
+
+def style_main_table(df_to_style: pd.DataFrame):
+    styles = pd.DataFrame("", index=df_to_style.index, columns=df_to_style.columns)
+    for col in df_to_style.columns:
+        if col in weekend_display_cols:
+            # 週末欄位淡紅底提示
+            styles[col] += "background-color: #FFF5F5;"
+        if col == "假日放假天數":
+            styles[col] += "background-color: #F4B084; color: #9C0006; font-weight: bold;"
+        elif col == "排休天數":
+            styles[col] += "background-color: #FFFF00; color: #0000FF; font-weight: bold;"
+        elif col in [
+            "早班天數",
+            "白班8-5天數",
+            "小夜天數",
+            "大夜天數",
+            "已公休天數",
+            "公休",
+        ]:
+            styles[col] += "color: #FF0000; font-weight: bold;"
+
+    # 排休儲存格灰底顯示（還原截圖視覺）
+    for r_idx in df_to_style.index:
+        for col in rename_map.values():
+            val = str(df_to_style.at[r_idx, col]).strip()
+            if val == "排休":
+                styles.at[r_idx, col] = (
+                    "background-color: #A6A6A6; color: #FFFFFF; font-weight: bold;"
+                )
+            elif val == "大":
+                styles.at[r_idx, col] += "color: #1F4E79; font-weight: bold;"
+            elif val == "小":
+                styles.at[r_idx, col] += "color: #375623; font-weight: bold;"
+    return styles
+
+
+st.subheader("📊 即時班表總覽與個人時數統計")
+st.dataframe(
+    preview_display_df.style.apply(style_main_table, axis=None),
+    hide_index=True,
+    use_container_width=True,
+    height=465,
+)
+
+# 下方每日照護人力統計表
+st.subheader("🚨 每日各班別照護人力檢核（地、感不計入白班）")
+daily_display_df = daily_stats.rename(columns=rename_map)
+
+
+def style_daily_table(df_daily: pd.DataFrame):
+    styles = pd.DataFrame("", index=df_daily.index, columns=df_daily.columns)
+    for row_label in ["小夜照護人力", "大夜照護人力"]:
+        for col in df_daily.columns:
+            val = df_daily.at[row_label, col]
+            if val == 0:
+                styles.at[row_label, col] = (
+                    "background-color: #FF0000; color: #FFFFFF; font-weight: bold;"
+                )
+            elif val == 1:
+                styles.at[row_label, col] = (
+                    "background-color: #FFC000; color: #000000; font-weight: bold;"
+                )
+    return styles
+
+
+st.dataframe(
+    daily_display_df.style.apply(style_daily_table, axis=None),
+    use_container_width=True,
+)
+
+st.caption(
+    "班別時間說明：地 / 白 08:30-17:00 ｜ 早 08:00-16:00 ｜ 小 16:00-24:00 ｜ 大 24:00-08:00"
+)
