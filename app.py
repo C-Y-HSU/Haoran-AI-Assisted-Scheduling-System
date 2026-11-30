@@ -114,13 +114,14 @@ def generate_ai_schedule(
 """
 
     response = client.models.generate_content(
-        model="gemini-3.8-flash",
+        model="gemini-4-hydrogen",
         contents=prompt_content,
         config=types.GenerateContentConfig(
             system_instruction=system_instruction,
             response_mime_type="application/json",
             response_schema=AIScheduleResponse,
             temperature=0.2,
+            thinking_config=types.ThinkingConfig(thinking_budget=1024),
         ),
     )
 
@@ -342,7 +343,6 @@ if st.session_state.is_admin:
                         st.session_state.schedule_df["編號"] == sid
                     ].tolist()[0]
 
-                    # 解析輸入序列（支援逗號分隔或單字元連打）
                     if "," in code_seq or " " in code_seq:
                         tokens = [
                             t.strip()
@@ -367,7 +367,6 @@ if st.session_state.is_admin:
         "✏️ 班表編輯區（點選儲存格可下拉選擇，或直接輸入代碼 `2`~`12` / `R` 自動轉換）"
     )
 
-    # 確保顯示前沒有 None 字串
     display_edit_df = st.session_state.schedule_df.fillna("")
 
     column_config = {
@@ -397,7 +396,6 @@ if st.session_state.is_admin:
         key="schedule_editor",
     )
 
-    # 偵測是否有輸入數字代碼或 R，若有則自動轉換並刷新畫面
     converted_df = normalize_schedule_codes(
         edited_df, st.session_state.year, st.session_state.month
     )
