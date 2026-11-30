@@ -35,17 +35,17 @@ CODE_TO_SHIFT = {
     "8": "地",
     "9": "感",
     "\\2": "休2",
-    "/2": "休2",  # 方便鍵盤順手輸入
+    "/2": "休2",
     "*2": "白☆",
     "11": "公假",
     "12": "颱",
-    "0": "",     # 輸入 0 可快速清除該格
+    "0": "",
 }
 
-# 給編輯器下拉選單使用的選項清單（同時包含中文班別與數字代碼，讓鍵盤直打數字也能通過驗證）
-EDITOR_DROPDOWN_OPTIONS = SHIFT_OPTIONS + [
-    k for k in CODE_TO_SHIFT.keys() if k != "0"
-] + ["R", "r"]
+# 給編輯器下拉選單使用的選項清單（同時包含中文班別與數字代碼）
+EDITOR_DROPDOWN_OPTIONS = (
+    SHIFT_OPTIONS + [k for k in CODE_TO_SHIFT.keys() if k != "0"] + ["R", "r"]
+)
 
 WEEKDAY_MAP = {0: "一", 1: "二", 2: "三", 3: "四", 4: "五", 5: "六", 6: "日"}
 
@@ -66,7 +66,19 @@ DEFAULT_STAFF = [
 ]
 
 
-def normalize_schedule_codes(df: pd.DataFrame, year: int, month: int) -> pd.DataFrame:
+def get_days_in_month(year: int, month: int) -> List[Tuple[int, str, bool]]:
+    """取得該月每日資訊: (日, 星期中文, 是否為週末)"""
+    num_days = calendar.monthrange(year, month)[1]
+    days_info = []
+    for d in range(1, num_days + 1):
+        wd = calendar.weekday(year, month, d)
+        days_info.append((d, WEEKDAY_MAP[wd], wd >= 5))
+    return days_info
+
+
+def normalize_schedule_codes(
+    df: pd.DataFrame, year: int, month: int
+) -> pd.DataFrame:
     """將表格中的數字代碼（如 2, 3, *2, R）自動轉換為正式中文班別"""
     days_info = get_days_in_month(year, month)
     day_cols = [str(d) for d, _, _ in days_info]
@@ -80,20 +92,307 @@ def normalize_schedule_codes(df: pd.DataFrame, year: int, month: int) -> pd.Data
                 continue
 
             val_str = str(raw_val).strip()
-            # 處理 R -> Repeat（複製前一天班別）
             if val_str.upper() == "R":
                 if d_idx > 0:
                     prev_col = day_cols[d_idx - 1]
                     clean_df.at[idx, col] = clean_df.at[idx, prev_col]
                 else:
                     clean_df.at[idx, col] = ""
-            # 處理代碼轉換
             elif val_str in CODE_TO_SHIFT:
                 clean_df.at[idx, col] = CODE_TO_SHIFT[val_str]
-            # 合法正式班別保留
             elif val_str in SHIFT_OPTIONS:
                 clean_df.at[idx, col] = val_str
             else:
                 clean_df.at[idx, col] = ""
 
     return clean_df
+
+
+def create_empty_schedule(year: int, month: int) -> pd.DataFrame:
+    """建立空白月班表 DataFrame"""
+    days_info = get_days_in_month(year, month)
+    rows = []
+    for staff in DEFAULT_STAFF:
+        row = {
+            "分區": staff["分區"],
+            "編號": staff["編號"],
+            "姓名": staff["姓名"],
+        }
+        for d, _, _ in days_info:
+            row[str(d)] = ""
+        row["已公休天數"] = staff["已公休天數"]
+        row["公休"] = staff["公休"]
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def compute_statistics(
+    df: pd.DataFrame, year: int, month: int
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """計算右側個人統計欄位與下方每日各班別照護人力"""
+    days_info = get_days_in_month(year, month)
+    day_cols = [str(d) for d, _, _ in days_info]
+    weekend_cols = {str(d) for d, _, is_wk in days_info if is_wk}
+
+    stat_rows = []
+    for _, r in df.iterrows():
+        shifts = [str(r.get(c, "")).strip() for c in day_cols]
+        early_cnt = shifts.count("早")
+        day_cnt = shifts.count("白") + shifts.count("白☆")
+        evening_cnt = shifts.count("小")
+        night_cnt = shifts.count("大")
+        off_cnt = shifts.count("排休") + shifts.count("休2")
+
+        holiday_off_cnt = sum(
+            1
+            for c in weekend_cols
+            if str(r.get(c, "")).strip() in ["排休", "休2", "公假"]
+        )
+
+        stat_rows.append({
+            "早班天數": early_cnt,
+            "白班8-5天數": day_cnt,
+            "小夜天數": evening_cnt,
+            "大夜天數": night_cnt,
+            "已公休天數": int(
+                pd.to_numeric(r.get("已公休天數", 0), errors="coerce") or 0
+            ),
+            "公休": int(pd.to_numeric(r.get("公休", 0), errors="coerce") or 0),
+            "假日放假天數": holiday_off_cnt,
+            "排休天數": off_cnt,
+        })
+
+    personal_stats_df = pd.DataFrame(stat_rows)
+
+    daily_counts = {
+        "白班照護人力": {},
+        "早班照護人力": {},
+        "小夜照護人力": {},
+        "大夜照護人力": {},
+    }
+    for c in day_cols:
+        col_vals = [str(val).strip() for val in df[c].tolist()]
+        daily_counts["白班照護人力"][c] = sum(
+            1 for v in col_vals if v in ["白", "白☆"]
+        )
+        daily_counts["早班照護人力"][c] = sum(1 for v in col_vals if v == "早")
+        daily_counts["小夜照護人力"][c] = sum(1 for v in col_vals if v == "小")
+        daily_counts["大夜照護人力"][c] = sum(1 for v in col_vals if v == "大")
+
+    daily_df = pd.DataFrame(daily_counts).T
+    return personal_stats_df, daily_df
+
+
+def export_to_excel(
+    df: pd.DataFrame, year: int, month: int, required_off_days: int
+) -> bytes:
+    """產出與機構格式 100% 相符的核章版 Excel (.xlsx)"""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = f"{year-1911}年{month}月班表"
+
+    ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE
+    ws.page_setup.paperSize = ws.PAPERSIZE_A4
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 1
+
+    days_info = get_days_in_month(year, month)
+    num_days = len(days_info)
+    personal_stats, daily_stats = compute_statistics(df, year, month)
+
+    roc_year = year - 1911
+    total_cols = 3 + num_days + 8
+
+    font_title = Font(name="標楷體", size=16, bold=True)
+    font_header = Font(name="標楷體", size=11, bold=True)
+    font_wknd = Font(name="標楷體", size=11, bold=True, color="FF0000")
+    font_body = Font(name="標楷體", size=11)
+    font_red_num = Font(name="Times New Roman", size=11, color="FF0000")
+    font_alert_zero = Font(
+        name="Times New Roman", size=11, bold=True, italic=True, color="FFFFFF"
+    )
+    font_alert_warn = Font(
+        name="Times New Roman", size=11, bold=True, color="000000"
+    )
+    font_footer = Font(name="標楷體", size=10)
+
+    fill_gray = PatternFill(
+        start_color="A6A6A6", end_color="A6A6A6", fill_type="solid"
+    )
+    fill_red = PatternFill(
+        start_color="FF0000", end_color="FF0000", fill_type="solid"
+    )
+    fill_orange = PatternFill(
+        start_color="FFC000", end_color="FFC000", fill_type="solid"
+    )
+    fill_yellow = PatternFill(
+        start_color="FFFF00", end_color="FFFF00", fill_type="solid"
+    )
+    fill_salmon = PatternFill(
+        start_color="F4B084", end_color="F4B084", fill_type="solid"
+    )
+
+    thin_side = Side(style="thin", color="000000")
+    border_all = Border(
+        left=thin_side, right=thin_side, top=thin_side, bottom=thin_side
+    )
+    align_center = Alignment(
+        horizontal="center", vertical="center", wrap_text=True
+    )
+
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=total_cols)
+    title_cell = ws.cell(
+        row=1,
+        column=1,
+        value=f"臺北市立浩然敬老院保健養護組安養區 {roc_year} 年 {month} 月份 護理人員班表 ( {required_off_days}天 OFF )",
+    )
+    title_cell.font = font_title
+    title_cell.alignment = align_center
+    ws.row_dimensions[1].height = 28
+
+    ws.merge_cells("A2:A3")
+    ws["A2"] = "分區"
+    ws.merge_cells("B2:C2")
+    ws["B2"] = "日期"
+    ws.merge_cells("B3:C3")
+    ws["B3"] = "姓   名  \\  星期"
+
+    for idx, (d, wd_str, is_wk) in enumerate(days_info):
+        col = 4 + idx
+        c_day = ws.cell(row=2, column=col, value=d)
+        c_wd = ws.cell(row=3, column=col, value=wd_str)
+        c_day.font = font_wknd if is_wk else font_header
+        c_wd.font = font_wknd if is_wk else font_header
+        c_day.alignment = align_center
+        c_wd.alignment = align_center
+
+    stat_headers = [
+        "早班天數",
+        "白班8-5天數",
+        "小夜天數",
+        "大夜天數",
+        "已公休天數",
+        "公休",
+        "假日放假天數",
+        "排休天數",
+    ]
+    for s_idx, s_title in enumerate(stat_headers):
+        col = 4 + num_days + s_idx
+        ws.merge_cells(start_row=2, start_column=col, end_row=3, end_column=col)
+        c_stat = ws.cell(row=2, column=col, value=s_title)
+        c_stat.font = font_header
+        c_stat.alignment = align_center
+        if s_title == "假日放假天數":
+            c_stat.fill = fill_salmon
+        elif s_title == "排休天數":
+            c_stat.fill = fill_yellow
+
+    for r in [2, 3]:
+        ws.row_dimensions[r].height = 20
+        for c in range(1, total_cols + 1):
+            cell = ws.cell(row=r, column=c)
+            cell.border = border_all
+            if not cell.alignment.horizontal:
+                cell.alignment = align_center
+            if not cell.font.name:
+                cell.font = font_header
+
+    start_staff_row = 4
+    for r_idx, row in df.iterrows():
+        excel_row = start_staff_row + r_idx
+        ws.row_dimensions[excel_row].height = 22
+
+        ws.cell(row=excel_row, column=1, value=row["分區"]).font = font_body
+        ws.cell(row=excel_row, column=2, value=row["編號"]).font = font_body
+        ws.cell(row=excel_row, column=3, value=row["姓名"]).font = font_body
+
+        for idx, (d, _, _) in enumerate(days_info):
+            col = 4 + idx
+            val = str(row.get(str(d), "")).strip()
+            cell = ws.cell(row=excel_row, column=col)
+            if val == "排休":
+                cell.value = ""
+                cell.fill = fill_gray
+            else:
+                cell.value = val
+                cell.font = font_body
+
+        p_stat = personal_stats.iloc[r_idx]
+        for s_idx, s_title in enumerate(stat_headers):
+            col = 4 + num_days + s_idx
+            cell = ws.cell(
+                row=excel_row, column=col, value=int(p_stat[s_title])
+            )
+            cell.font = font_red_num
+            if s_title == "假日放假天數":
+                cell.fill = fill_salmon
+            elif s_title == "排休天數":
+                cell.fill = fill_yellow
+
+        for c in range(1, total_cols + 1):
+            ws.cell(row=excel_row, column=c).border = border_all
+            ws.cell(row=excel_row, column=c).alignment = align_center
+
+    ws.merge_cells(
+        start_row=start_staff_row,
+        start_column=1,
+        end_row=start_staff_row + 8,
+        end_column=1,
+    )
+    ws.merge_cells(
+        start_row=start_staff_row + 9,
+        start_column=1,
+        end_row=start_staff_row + 10,
+        end_column=1,
+    )
+
+    summary_start_row = start_staff_row + len(df)
+    summary_labels = [
+        "白班照護人力",
+        "早班照護人力",
+        "小夜照護人力",
+        "大夜照護人力",
+    ]
+    for s_idx, label in enumerate(summary_labels):
+        r_num = summary_start_row + s_idx
+        ws.row_dimensions[r_num].height = 20
+        ws.merge_cells(start_row=r_num, start_column=1, end_row=r_num, end_column=3)
+        lbl_cell = ws.cell(row=r_num, column=1, value=label)
+        lbl_cell.font = font_header
+        lbl_cell.alignment = align_center
+
+        for idx, (d, _, _) in enumerate(days_info):
+            col = 4 + idx
+            cnt = int(daily_stats.loc[label, str(d)])
+            c_val = ws.cell(row=r_num, column=col, value=cnt)
+            c_val.alignment = align_center
+            c_val.font = font_body
+
+            if label in ["小夜照護人力", "大夜照護人力"]:
+                if cnt == 0:
+                    c_val.fill = fill_red
+                    c_val.font = font_alert_zero
+                elif cnt == 1:
+                    c_val.fill = fill_orange
+                    c_val.font = font_alert_warn
+
+        for c in range(1, 4 + num_days):
+            ws.cell(row=r_num, column=c).border = border_all
+
+    info_row = summary_start_row + 4
+    ws.row_dimensions[info_row].height = 18
+    ws.merge_cells(start_row=info_row, start_column=1, end_row=info_row, end_column=3)
+    ws.cell(row=info_row, column=1, value="輪休").font = font_footer
+    ws.cell(row=info_row, column=1).alignment = align_center
+
+    ws.merge_cells(start_row=info_row, start_column=4, end_row=info_row, end_column=9)
+    ws.cell(row=info_row, column=4, value="地   白 08:30-17:00").font = font_footer
+
+    ws.merge_cells(start_row=info_row, start_column=10, end_row=info_row, end_column=15)
+    ws.cell(row=info_row, column=10, value="早 08:00-16:00").font = font_footer
+
+    ws.merge_cells(start_row=info_row, start_column=16, end_row=info_row, end_column=21)
+    ws.cell(row=info_row, column=16, value="小 16:00-24:00").font = font_footer
+
+    ws.merge_cells(start_row=info_row, start_column=22, end_row=info_row
