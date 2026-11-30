@@ -47,7 +47,7 @@ class StaffScheduleItem(BaseModel):
     )
 
 
-class AIScheduleResponse(Base):
+class AIScheduleResponse(BaseModel):
     reasoning: str = Field(description="簡述本次排班考量的規則與人力分配邏輯")
     schedules: list[StaffScheduleItem]
 
