@@ -39,7 +39,7 @@ if "backup_df" not in st.session_state:
 # ==========================================
 # Pydantic Schema for Gemini Structured Output
 # ==========================================
-class StaffScheduleItem(BaseModel):
+class StaffScheduleItem(Base):
     staff_id: int = Field(description="人員編號 (1~12)")
     name: str = Field(description="人員姓名")
     shifts: list[str] = Field(
@@ -47,7 +47,7 @@ class StaffScheduleItem(BaseModel):
     )
 
 
-class AIScheduleResponse(BaseModel):
+class AIScheduleResponse(Base):
     reasoning: str = Field(description="簡述本次排班考量的規則與人力分配邏輯")
     schedules: list[StaffScheduleItem]
 
@@ -115,8 +115,8 @@ def generate_ai_schedule(
 {user_prompt}
 """
 
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
+    response = client.s.generate_content(
+        model="gemini-3.8-flash",
         contents=prompt_content,
         config=types.GenerateContentConfig(
             system_instruction=system_instruction,
