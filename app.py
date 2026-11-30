@@ -1,4 +1,3 @@
-import copy
 import json
 import os
 from google import genai
@@ -6,12 +5,15 @@ from google.genai import types
 import pandas as pd
 from pydantic import BaseModel, Field
 from schedule_engine import (
+    CODE_TO_SHIFT,
+    EDITOR_DROPDOWN_OPTIONS,
     SHIFT_OPTIONS,
     compute_statistics,
     create_empty_schedule,
     export_to_excel,
     get_days_in_month,
     import_from_excel,
+    normalize_schedule_codes,
 )
 import streamlit as st
 
@@ -36,9 +38,6 @@ if "backup_df" not in st.session_state:
     st.session_state.backup_df = None
 
 
-# ==========================================
-# Pydantic Schema for Gemini Structured Output
-# ==========================================
 class StaffScheduleItem(BaseModel):
     staff_id: int = Field(description="人員編號 (1~12)")
     name: str = Field(description="人員姓名")
@@ -72,13 +71,12 @@ def generate_ai_schedule(
         [f"{d}日(週{wd})" for d, wd, _ in days_info]
     )
 
-    # 整理目前班表狀態（已填寫的格子視為硬性鎖定條件）
     current_state = []
     for _, row in df.iterrows():
         locked_shifts = {
             c: str(row[c]).strip()
             for c in day_cols
-            if str(row[c]).strip() != ""
+            if str(row[c]).strip() not in ["", "None", "nan"]
         }
         current_state.append({
             "staff_id": int(row["編號"]),
@@ -115,8 +113,8 @@ def generate_ai_schedule(
 {user_prompt}
 """
 
-    response = client.s.generate_content(
-        model="gemini-3.8-flash",
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
         contents=prompt_content,
         config=types.GenerateContentConfig(
             system_instruction=system_instruction,
@@ -139,9 +137,8 @@ def generate_ai_schedule(
             idx = row_idx[0]
             for d_idx, val in enumerate(shifts):
                 col_name = str(d_idx + 1)
-                # 雙重保險：若原本已有填值，強制保留原值
                 orig_val = str(df.at[idx, col_name]).strip()
-                if orig_val != "":
+                if orig_val not in ["", "None", "nan"]:
                     new_df.at[idx, col_name] = orig_val
                 else:
                     clean_val = val.strip() if val.strip() in SHIFT_OPTIONS else ""
@@ -173,7 +170,6 @@ with st.sidebar:
 
     st.divider()
 
-    # 編輯模式才顯示月份切換與 Excel 匯入
     if st.session_state.is_admin:
         st.subheader("📅 班表月份設定")
         col_y, col_m = st.columns(2)
@@ -226,7 +222,9 @@ with st.sidebar:
                     st.session_state.year = y
                     st.session_state.month = m
                     st.session_state.required_off = off
-                    st.session_state.schedule_df = loaded_df
+                    st.session_state.schedule_df = normalize_schedule_codes(
+                        loaded_df, y, m
+                    )
                     st.success(f"成功載入 {y-1911}年{m}月 班表！")
                     st.rerun()
                 except Exception as e:
@@ -262,7 +260,7 @@ days_info = get_days_in_month(st.session_state.year, st.session_state.month)
 day_cols = [str(d) for d, _, _ in days_info]
 
 # ==========================================
-# 編輯模式專區：AI 智慧排班助手 + 互動編輯器
+# 編輯模式專區
 # ==========================================
 if st.session_state.is_admin:
     with st.expander("🤖 Gemini AI 智慧排班助手（點擊展開）", expanded=False):
@@ -311,7 +309,67 @@ if st.session_state.is_admin:
         if "last_ai_note" in st.session_state and st.session_state.last_ai_note:
             st.info(f"**AI 排班說明：** {st.session_state.last_ai_note}")
 
-    st.subheader("✏️ 班表編輯區（點選儲存格即可切換班別，右側可手動修改公休）")
+    # 代碼速填與對照表
+    with st.expander("⌨️ 鍵盤代碼對照與整月速填工具（點擊展開）", expanded=True):
+        st.markdown(
+            "**代碼對照（表格內直接輸入代碼或選取皆可）：** "
+            "`2`➡白 ｜ `3`➡排休 ｜ `4`➡早 ｜ `5`➡小 ｜ `6`➡大 ｜ `7`➡補 ｜ "
+            "`8`➡地 ｜ `9`➡感 ｜ `\\2`➡休2 ｜ `*2`➡白☆ ｜ `11`➡公假 ｜ `12`➡颱 ｜ `R`➡重複前一天"
+        )
+        q_col1, q_col2, q_col3, q_col4 = st.columns([1.5, 1, 3.5, 1.2])
+        staff_names = [
+            f"{int(r['編號'])} - {r['姓名']}"
+            for _, r in st.session_state.schedule_df.iterrows()
+        ]
+        with q_col1:
+            target_staff = st.selectbox("選擇要速填的人員", options=staff_names)
+        with q_col2:
+            start_day = st.number_input(
+                "起始日", min_value=1, max_value=len(days_info), value=1
+            )
+        with q_col3:
+            code_seq = st.text_input(
+                "輸入代碼序列（可用逗號分隔，如：2,2,3,4,5,6,R 或單碼連打如 223456）",
+                placeholder="例如：3,3,2,2,2,R,3 或 6663322",
+            )
+        with q_col4:
+            st.write("")
+            st.write("")
+            if st.button("⚡ 套用代碼", use_container_width=True):
+                if code_seq.strip():
+                    sid = int(target_staff.split(" - ")[0])
+                    row_idx = st.session_state.schedule_df.index[
+                        st.session_state.schedule_df["編號"] == sid
+                    ].tolist()[0]
+
+                    # 解析輸入序列（支援逗號分隔或單字元連打）
+                    if "," in code_seq or " " in code_seq:
+                        tokens = [
+                            t.strip()
+                            for t in code_seq.replace(" ", ",").split(",")
+                            if t.strip()
+                        ]
+                    else:
+                        tokens = list(code_seq.strip())
+
+                    temp_df = st.session_state.schedule_df.copy()
+                    for offset, token in enumerate(tokens):
+                        target_d = start_day + offset
+                        if target_d <= len(days_info):
+                            temp_df.at[row_idx, str(target_d)] = token
+
+                    st.session_state.schedule_df = normalize_schedule_codes(
+                        temp_df, st.session_state.year, st.session_state.month
+                    )
+                    st.rerun()
+
+    st.subheader(
+        "✏️ 班表編輯區（點選儲存格可下拉選擇，或直接輸入代碼 `2`~`12` / `R` 自動轉換）"
+    )
+
+    # 確保顯示前沒有 None 字串
+    display_edit_df = st.session_state.schedule_df.fillna("")
+
     column_config = {
         "分區": st.column_config.TextColumn("分區", width="small"),
         "編號": st.column_config.NumberColumn("編號", disabled=True, width="small"),
@@ -326,22 +384,31 @@ if st.session_state.is_admin:
     for d, wd, _ in days_info:
         column_config[str(d)] = st.column_config.SelectboxColumn(
             label=f"{d}\n({wd})",
-            options=SHIFT_OPTIONS,
+            options=EDITOR_DROPDOWN_OPTIONS,
             width="small",
         )
 
     edited_df = st.data_editor(
-        st.session_state.schedule_df,
+        display_edit_df,
         column_config=column_config,
         hide_index=True,
         use_container_width=True,
         height=465,
         key="schedule_editor",
     )
-    st.session_state.schedule_df = edited_df
+
+    # 偵測是否有輸入數字代碼或 R，若有則自動轉換並刷新畫面
+    converted_df = normalize_schedule_codes(
+        edited_df, st.session_state.year, st.session_state.month
+    )
+    if not converted_df.equals(st.session_state.schedule_df):
+        st.session_state.schedule_df = converted_df
+        st.rerun()
+    else:
+        st.session_state.schedule_df = converted_df
 
 # ==========================================
-# 即時視覺化預覽與統計表（檢視模式 & 編輯模式皆即時同步）
+# 即時視覺化預覽與統計表
 # ==========================================
 personal_stats, daily_stats = compute_statistics(
     st.session_state.schedule_df,
@@ -349,7 +416,6 @@ personal_stats, daily_stats = compute_statistics(
     st.session_state.month,
 )
 
-# 組合完整預覽表（含右側個人統計）
 preview_df = pd.concat(
     [
         st.session_state.schedule_df[["分區", "編號", "姓名"] + day_cols],
@@ -358,7 +424,6 @@ preview_df = pd.concat(
     axis=1,
 )
 
-# 重新命名日期欄位加上星期，方便檢視
 rename_map = {str(d): f"{d}({wd})" for d, wd, _ in days_info}
 weekend_display_cols = {f"{d}({wd})" for d, wd, is_wk in days_info if is_wk}
 preview_display_df = preview_df.rename(columns=rename_map)
@@ -368,7 +433,6 @@ def style_main_table(df_to_style: pd.DataFrame):
     styles = pd.DataFrame("", index=df_to_style.index, columns=df_to_style.columns)
     for col in df_to_style.columns:
         if col in weekend_display_cols:
-            # 週末欄位淡紅底提示
             styles[col] += "background-color: #FFF5F5;"
         if col == "假日放假天數":
             styles[col] += "background-color: #F4B084; color: #9C0006; font-weight: bold;"
@@ -384,7 +448,6 @@ def style_main_table(df_to_style: pd.DataFrame):
         ]:
             styles[col] += "color: #FF0000; font-weight: bold;"
 
-    # 排休儲存格灰底顯示（還原截圖視覺）
     for r_idx in df_to_style.index:
         for col in rename_map.values():
             val = str(df_to_style.at[r_idx, col]).strip()
@@ -407,7 +470,6 @@ st.dataframe(
     height=465,
 )
 
-# 下方每日照護人力統計表
 st.subheader("🚨 每日各班別照護人力檢核（地、感不計入白班）")
 daily_display_df = daily_stats.rename(columns=rename_map)
 
