@@ -395,4 +395,66 @@ def export_to_excel(
     ws.merge_cells(start_row=info_row, start_column=16, end_row=info_row, end_column=21)
     ws.cell(row=info_row, column=16, value="小 16:00-24:00").font = font_footer
 
-    ws.merge_cells(start_row=info_row, start_column=22, end_row=info_row
+    ws.merge_cells(start_row=info_row, start_column=22, end_row=info_row, end_column=27)
+    ws.cell(row=info_row, column=22, value="大 24:00-08:00").font = font_footer
+
+    sign_row_1 = info_row + 1
+    ws.row_dimensions[sign_row_1].height = 24
+    sign_titles = [
+        (1, "排班者："),
+        (6, "單位主管："),
+        (12, "人事室："),
+        (18, "秘書："),
+        (23, "副院長："),
+        (29, "院長："),
+    ]
+    for col_pos, text in sign_titles:
+        c = ws.cell(row=sign_row_1, column=col_pos, value=text)
+        c.font = font_header
+
+    sign_row_2 = info_row + 2
+    ws.row_dimensions[sign_row_2].height = 24
+    ws.cell(row=sign_row_2, column=1, value="小組長：").font = font_header
+    ws.cell(row=sign_row_2, column=6, value="敬會護理長：").font = font_header
+
+    ws.column_dimensions["A"].width = 6
+    ws.column_dimensions["B"].width = 4
+    ws.column_dimensions["C"].width = 9
+    for idx in range(num_days):
+        col_letter = get_column_letter(4 + idx)
+        ws.column_dimensions[col_letter].width = 3.6
+    for s_idx in range(8):
+        col_letter = get_column_letter(4 + num_days + s_idx)
+        ws.column_dimensions[col_letter].width = 5.2
+
+    ws.views.sheetView[0].showGridLines = False
+
+    meta_ws = wb.create_sheet(title="_SystemData")
+    meta_ws.sheet_state = "hidden"
+    meta_payload = {
+        "year": year,
+        "month": month,
+        "required_off_days": required_off_days,
+        "records": df.to_dict(orient="records"),
+    }
+    meta_ws["A1"] = json.dumps(meta_payload, ensure_ascii=False)
+
+    output = io.BytesIO()
+    wb.save(output)
+    return output.getvalue()
+
+
+def import_from_excel(file_bytes: bytes) -> Tuple[int, int, int, pd.DataFrame]:
+    """從本系統匯出的 Excel 讀取班表狀態"""
+    wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
+    if "_SystemData" in wb.sheetnames:
+        raw_json = wb["_SystemData"]["A1"].value
+        payload = json.loads(raw_json)
+        df = pd.DataFrame(payload["records"])
+        return (
+            payload["year"],
+            payload["month"],
+            payload["required_off_days"],
+            df,
+        )
+    raise ValueError("此 Excel 檔案非本系統匯出格式，請確認上傳正確的班表檔案。")
